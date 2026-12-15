@@ -362,7 +362,23 @@ interface FireRecord extends FireMessage {
  */
 interface PendingWakeup {
   readonly watchId: string
+  /** Stable durable identity of this fire (`watchId:fireNumber`), used for
+   * resident batch dedupe and crash-window requeue dedupe. */
+  readonly eventId: string
   readonly text: string
+}
+
+/** Optional host service that routes external input into an open turn-resident
+ * turn instead of waiting for an idle edge. Duck-typed at runtime; older hosts
+ * and hosts without the turn-resident plugin simply do not provide it. */
+interface TurnResidentServiceLike {
+  status(sessionId: string): unknown
+  deliverEvent(sessionId: string, event: {
+    id: string
+    source: { kind: 'sentinel'; watchIds: readonly string[] }
+    text: string
+    target?: 'steer' | 'inject' | 'queue'
+  }): unknown
 }
 
 /** All sentinel state for one session; lives as long as the server, not the agent. */
@@ -379,6 +395,10 @@ class SessionWatch {
   readonly pendingWakeups: PendingWakeup[] = []
   /** Cumulative wakeups dropped by the pending-queue cap (visible, not silent). */
   droppedWakeups = 0
+  /** In-flight/retry batch: retries keep the SAME batch event id. */
+  retryBatch: PendingWakeup[] = []
+  /** Per-watch serialization chain for deliver/flush/markDelivered. */
+  deliveryTail: Promise<void> = Promise.resolve()
 
   constructor(readonly sessionId: string) {}
 
@@ -414,6 +434,9 @@ class SentinelRuntime {
   private disposed = false
   /** This process owns probing/delivery. False while another instance's lease is fresh. */
   private duty = false
+  /** Runtime-global fire identity sets (key = `${sessionId}\0${eventId}`). */
+  private readonly deliveredEventIds = new Set<string>()
+  private readonly seenEventIds = new Set<string>()
 
   constructor(
     private readonly ctx: ContextLike,
@@ -552,6 +575,7 @@ class SentinelRuntime {
       const watch = this.watchOf(sessionId)
       watch.rows = rows
       this.refold(watch)
+      this.rememberFiredRows(watch)
       this.requeueUndelivered(watch)
       if (watch.folded.active.size === 0 && watch.pendingWakeups.length === 0) {
         watch.closeSensors()
@@ -563,22 +587,61 @@ class SentinelRuntime {
   }
 
   /** Crash-window recovery: fires logged after the latest delivered watermark
-   * requeue now (oldest first, capped like any batch) so a crash between
-   * logging and delivering cannot lose the wakeup. */
+   * requeue now (oldest first) so a crash between logging and delivering
+   * cannot lose the wakeup. The bounded-queue trim runs only when delivery
+   * settles into the non-resident path, so a resident turn never drops a
+   * queued trigger. */
+  private eventKey(watch: SessionWatch, eventId: string): string {
+    return `${watch.sessionId}\0${eventId}`
+  }
+
+  private isEventDelivered(watch: SessionWatch, eventId: string): boolean {
+    return this.deliveredEventIds.has(this.eventKey(watch, eventId))
+  }
+
+  /** Rebuild delivered/seen fire ids from the folded sidecar rows on load/adopt. */
+  private rememberFiredRows(watch: SessionWatch): void {
+    const undelivered = new Set(watch.folded.undeliveredFires.map(entry => sentinelFireId(entry.sub.id, entry.fact.fireNumber)))
+    for (const row of watch.rows) {
+      const change = (isRecord(row) && isRecord(row['payload']) ? row['payload'] : row) as Record<string, unknown>
+      if (!isRecord(change) || change['change'] !== 'fired') continue
+      const id = change['id']
+      const fact = change['fact']
+      if (typeof id !== 'string' || !isRecord(fact)) continue
+      const fireNumber = fact['fireNumber']
+      if (typeof fireNumber !== 'number' || !Number.isInteger(fireNumber)) continue
+      const eventId = sentinelFireId(id, fireNumber)
+      if (undelivered.has(eventId)) continue
+      const key = this.eventKey(watch, eventId)
+      this.deliveredEventIds.add(key)
+      this.seenEventIds.add(key)
+    }
+  }
+
+  /** Crash-window recovery: queued/in-flight/retry batch, never re-queue a delivered or seen fire id. */
   private requeueUndelivered(watch: SessionWatch): void {
     const pending = watch.folded.undeliveredFires
-    if (pending.length === 0) return
-    const capped = pending.slice(-this.config.maxPendingWakeups)
-    watch.pendingWakeups.push(...capped.map(entry => ({
-      watchId: entry.sub.id,
-      text: renderWakeup(entry.sub, entry.fact, this.config.locale ?? 'en'),
-    })))
-    const dropped = pending.length - capped.length
-    if (dropped > 0) {
-      watch.droppedWakeups += dropped
-      this.warn(`requeue for "${watch.sessionId}": dropped ${String(dropped)} oldest undelivered wakeup(s) over the cap`)
+    if (pending.length === 0 && watch.retryBatch.length === 0) return
+    const queued = new Set([
+      ...watch.pendingWakeups.map(entry => entry.eventId),
+      ...watch.retryBatch.map(entry => entry.eventId),
+    ])
+    const entries: PendingWakeup[] = []
+    for (const entry of pending) {
+      const eventId = sentinelFireId(entry.sub.id, entry.fact.fireNumber)
+      const key = this.eventKey(watch, eventId)
+      if (queued.has(eventId) || this.deliveredEventIds.has(key) || this.seenEventIds.has(key)) continue
+      queued.add(eventId)
+      this.seenEventIds.add(key)
+      entries.push({
+        watchId: entry.sub.id,
+        eventId,
+        text: renderWakeup(entry.sub, entry.fact, this.config.locale ?? 'en'),
+      })
     }
-    this.warn(`requeued ${String(pending.length)} undelivered wakeup(s) for "${watch.sessionId}"`)
+    if (entries.length === 0) return
+    watch.pendingWakeups.push(...entries)
+    this.warn(`requeued ${String(entries.length)} undelivered wakeup(s) for "${watch.sessionId}"`)
   }
 
   /**
@@ -601,6 +664,7 @@ class SentinelRuntime {
       if (rows.length <= watch.rows.length) continue
       watch.rows = rows
       this.refold(watch)
+      this.rememberFiredRows(watch)
       this.requeueUndelivered(watch)
     }
   }
@@ -1103,13 +1167,17 @@ class SentinelRuntime {
     // Only the duty owner queues in-memory wakeups; on a passive instance the
     // queue would never drain — the owner requeues this fire from the log.
     if (!this.duty) return
-    watch.pendingWakeups.push({ watchId: sub.id, text: renderWakeup(sub, fact, this.config.locale ?? 'en') })
-    if (watch.pendingWakeups.length > this.config.maxPendingWakeups) {
-      const dropped = watch.pendingWakeups.length - this.config.maxPendingWakeups
-      watch.pendingWakeups.splice(0, dropped)
-      watch.droppedWakeups += dropped
-      this.warn(`pending wakeup overflow for "${watch.sessionId}": dropped ${String(dropped)} oldest (agent busy?)`)
-    }
+    const eventId = sentinelFireId(sub.id, fact.fireNumber)
+    const key = this.eventKey(watch, eventId)
+    const alreadyQueued = watch.pendingWakeups.some(entry => entry.eventId === eventId)
+      || watch.retryBatch.some(entry => entry.eventId === eventId)
+    if (this.deliveredEventIds.has(key) || this.seenEventIds.has(key) || alreadyQueued) return
+    this.seenEventIds.add(key)
+    watch.pendingWakeups.push({
+      watchId: sub.id,
+      eventId,
+      text: renderWakeup(sub, fact, this.config.locale ?? 'en'),
+    })
   }
 
   /** Fan one fire out to the optional external notify webhook. At-most-once:
@@ -1228,35 +1296,76 @@ class SentinelRuntime {
     }
   }
 
-  /**
-   * Deliver queued wakeups. A live idle agent gets them immediately; a
-   * dormant session is resumed first — that resurrection is the plugin's
-   * whole reason to exist.
-   */
-  private async deliver(watch: SessionWatch): Promise<void> {
-    if (!this.duty || watch.pendingWakeups.length === 0) return
-    let agent: AgentLike
+  /** Optional turn-resident Host service (duck-typed; absent on older/other hosts). */
+  private turnResidentService(): TurnResidentServiceLike | undefined {
+    let service: unknown
     try {
-      agent = await this.ensureAgent(watch.sessionId)
-    } catch (error: unknown) {
-      this.warn(`could not resume session "${watch.sessionId}" for wakeup (will retry): ${describe(error)}`)
-      return
+      service = this.ctx.get?.('turnResident')
+    } catch {
+      return undefined
     }
-    if (agent.status !== 'idle' || watch.pendingWakeups.length === 0) return
-    const batch = watch.pendingWakeups.splice(0, watch.pendingWakeups.length)
+    if (!isRecord(service)) return undefined
+    if (typeof service['status'] !== 'function' || typeof service['deliverEvent'] !== 'function') return undefined
+    return service as unknown as TurnResidentServiceLike
+  }
+
+  private isResidentSession(sessionId: string): boolean {
+    const service = this.turnResidentService()
+    if (service === undefined) return false
+    try {
+      const status: unknown = service.status(sessionId)
+      return isRecord(status) && status['mode'] === 'resident' && status['phase'] !== 'off'
+    } catch {
+      return false
+    }
+  }
+
+  /** Route one wakeup batch into the open resident turn (same turn, next step). */
+  private deliverResident(watch: SessionWatch, batch: readonly PendingWakeup[]): boolean {
+    const service = this.turnResidentService()
+    if (service === undefined) return false
     // One message is the delivery unit, so its source names the whole batch:
     // Set insertion order preserves first-occurrence (queue) order, and a watch
     // that fired twice into the same batch appears once.
     const watchIds: readonly string[] = [...new Set(batch.map(entry => entry.watchId))]
+    const eventId = `sentinel-batch:${batch.map(entry => entry.eventId).join('+')}`
+    let result: unknown
     try {
-      agent.followup(createUserMessage({
-        content: [{ type: 'text', text: batch.map(entry => entry.text).join('\n\n---\n\n') }],
+      result = service.deliverEvent(watch.sessionId, {
+        id: eventId,
         source: { kind: 'sentinel', watchIds },
-      }))
+        text: batch.map(entry => entry.text).join('\n\n---\n\n'),
+        target: 'steer',
+      })
     } catch (error: unknown) {
-      this.warn(`wakeup delivery failed for session "${watch.sessionId}": ${describe(error)}`)
-      watch.pendingWakeups.unshift(...batch)
-      return
+      this.warn(`resident wakeup delivery failed for session "${watch.sessionId}": ${describe(error)}`)
+      return false
+    }
+    return isRecord(result) && (result['delivered'] === true || result['duplicate'] === true)
+  }
+
+  /** Non-resident bounded queue: drop oldest over the cap (visible, never silent). */
+  private trimPending(watch: SessionWatch): void {
+    if (watch.pendingWakeups.length <= this.config.maxPendingWakeups) return
+    const dropped = watch.pendingWakeups.length - this.config.maxPendingWakeups
+    const removed = watch.pendingWakeups.splice(0, dropped)
+    watch.droppedWakeups += removed.length
+    this.warn(`pending wakeup overflow for "${watch.sessionId}": dropped ${String(removed.length)} oldest (agent busy?)`)
+  }
+
+  /** Serialize deliver/flush/markDelivered per watch (one chain per session). */
+  private enqueueDelivery<T>(watch: SessionWatch, task: () => Promise<T>): Promise<T> {
+    const next = watch.deliveryTail.then(task, task)
+    watch.deliveryTail = next.then(() => undefined, () => undefined)
+    return next
+  }
+
+  /** Record the delivered batch ids and commit the sidecar watermark. */
+  private async markDeliveredNow(watch: SessionWatch, batch: readonly PendingWakeup[] = []): Promise<void> {
+    for (const entry of batch) {
+      const key = this.eventKey(watch, entry.eventId)
+      this.deliveredEventIds.add(key)
+      this.seenEventIds.add(key)
     }
     // Delivery watermark (at-least-once): if this write fails, the next boot
     // requeues the same batch once — a duplicate beats a lost wakeup.
@@ -1267,15 +1376,111 @@ class SentinelRuntime {
     }
   }
 
-  /** Idle-edge and heartbeat entry: fire-and-forget delivery. */
+  /** Public watermark writer shares the per-watch delivery chain. */
+  private async markDelivered(watch: SessionWatch, batch: readonly PendingWakeup[] = []): Promise<void> {
+    return this.enqueueDelivery(watch, () => this.markDeliveredNow(watch, batch))
+  }
+
+  /** Non-resident followup delivery; false on failure so the retry keeps the same batch id. */
+  private deliverFollowup(agent: AgentLike, watch: SessionWatch, batch: readonly PendingWakeup[]): boolean {
+    const watchIds: readonly string[] = [...new Set(batch.map(entry => entry.watchId))]
+    try {
+      agent.followup(createUserMessage({
+        content: [{ type: 'text', text: batch.map(entry => entry.text).join('\n\n---\n\n') }],
+        source: { kind: 'sentinel', watchIds },
+      }))
+      return true
+    } catch (error: unknown) {
+      this.warn(`wakeup delivery failed for session "${watch.sessionId}": ${describe(error)}`)
+      return false
+    }
+  }
+
+  /**
+   * Deliver queued wakeups. A live idle agent gets them immediately; a
+   * dormant session is resumed first — that resurrection is the plugin's
+   * whole reason to exist. When the Host marks this session resident
+   * (turn-resident integration), the batch goes through
+   * turnResident.deliverEvent instead, into the SAME open turn, without
+   * waiting for an idle edge.
+   *
+   * All deliveries for one watch run on a single chain: concurrent flush/
+   * deliver/markDelivered calls never interleave, a failed batch stays in
+   * `retryBatch` (same batch event id on retry), and fire ids are deduped
+   * runtime-globally by eventId.
+   */
+  private async deliver(watch: SessionWatch): Promise<void> {
+    return this.enqueueDelivery(watch, () => this.deliverNow(watch))
+  }
+
+  private async deliverNow(watch: SessionWatch): Promise<void> {
+    if (!this.duty) return
+    for (;;) {
+      if (watch.retryBatch.length > 0) {
+        const batch = watch.retryBatch
+        let agent: AgentLike
+        try {
+          agent = await this.ensureAgent(watch.sessionId)
+        } catch (error: unknown) {
+          this.warn(`could not resume session "${watch.sessionId}" for wakeup (will retry): ${describe(error)}`)
+          return
+        }
+        if (this.isResidentSession(watch.sessionId)) {
+          if (!this.deliverResident(watch, batch)) return
+        } else {
+          if (agent.status !== 'idle') return
+          if (!this.deliverFollowup(agent, watch, batch)) return
+        }
+        watch.retryBatch = []
+        await this.markDeliveredNow(watch, batch)
+        continue
+      }
+      watch.pendingWakeups.splice(0, watch.pendingWakeups.length, ...watch.pendingWakeups.filter(entry => !this.isEventDelivered(watch, entry.eventId)))
+      if (watch.pendingWakeups.length === 0) return
+      let agent: AgentLike
+      try {
+        agent = await this.ensureAgent(watch.sessionId)
+      } catch (error: unknown) {
+        this.warn(`could not resume session "${watch.sessionId}" for wakeup (will retry): ${describe(error)}`)
+        return
+      }
+      if (watch.pendingWakeups.length === 0 && watch.retryBatch.length === 0) return
+      if (this.isResidentSession(watch.sessionId)) {
+        if (watch.retryBatch.length > 0) continue
+        if (watch.pendingWakeups.length === 0) return
+        const batch = watch.pendingWakeups.splice(0, watch.pendingWakeups.length)
+        if (!this.deliverResident(watch, batch)) {
+          watch.retryBatch = batch
+          return
+        }
+        await this.markDeliveredNow(watch, batch)
+        continue
+      }
+      this.trimPending(watch)
+      if (agent.status !== 'idle' || watch.pendingWakeups.length === 0) return
+      const batch = watch.pendingWakeups.splice(0, watch.pendingWakeups.length)
+      if (!this.deliverFollowup(agent, watch, batch)) {
+        watch.retryBatch = batch
+        return
+      }
+      await this.markDeliveredNow(watch, batch)
+    }
+  }
+
+  /** Idle-edge and heartbeat entry: fire-and-forget delivery (serialized per watch). */
   flushWakeups(watch: SessionWatch): void {
-    if (watch.pendingWakeups.length === 0) return
+    if (watch.pendingWakeups.length === 0 && watch.retryBatch.length === 0) return
     void this.deliver(watch)
   }
 }
 
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+/** Stable identity of one durable fire, used to dedupe resident batches and requeues. */
+function sentinelFireId(watchId: string, fireNumber: number): string {
+  return `${watchId}:${String(fireNumber)}`
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -1592,7 +1797,7 @@ function collectWatchRows(runtime: SentinelRuntime, ctx: ContextLike, sessionId:
         lastState: probeState?.lastState,
         lastProbeAt: probeState?.lastProbeAt,
         nextDueAt: probeState?.nextDueAt,
-        pendingWakeups: watch.pendingWakeups.length,
+        pendingWakeups: watch.pendingWakeups.length + watch.retryBatch.length,
       })
     }
   }
