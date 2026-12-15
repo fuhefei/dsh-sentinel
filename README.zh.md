@@ -124,6 +124,12 @@ templates/layouts/document.html  文档元信息与资源链接
 
 ## 兼容性
 
+`v0.17.0` 完整适配 DSH `0.3.0-rc.2`，同时保持对 DSH `0.2.x` 线的向后兼容（`engines.dsh: ">=0.2.0-0 <0.3.0-0 || >=0.3.0-0 <0.4.0-0"`）：
+
+- **DSH 0.3+ webhook 路由鉴权**：DSH `0.3.0` 将省略 `auth` 的 `WebServer.register()` 路由默认收紧为 `required`，导致无 Cookie 的 `curl` / CI 向 `POST /plugins/dsh-sentinel/hook` 推送时返回 `401 Unauthorized`。现已为 hook 路由显式声明 `auth: "anonymous"`（与官方 webhook 适配器一致）；宿主 Host/Origin 信任栅栏仍先于匿名放行执行，`requestAllowed()` 继续拦住跨站与 DNS 重绑定请求；UI 与控制路由（`/state`、`/dashboard`、`/cancel` 及 dashboard 静态资源）仍维持宿主鉴权。旧版 `0.2.x` 宿主会自动忽略多余字段。
+- **休眠会话恢复 preset 查询**：`ensureAgent()` 优先调用 `agentPresets.presetForSession(agent.session)`（DSH `0.3.0+`），不再触发已弃用的 `sessionProjections.stateOf(session, "agentPreset")` 告警；在无该方法的 `0.2.x` 宿主上自动回退到旧路径。
+- **React 19 与 peer 范围对齐**：`peerDependencies` 放宽至同时覆盖 `0.2.x` 与 `0.3.x`（`>=0.2.0-rc.2 <0.3.0-0 || >=0.3.0-0 <0.4.0-0`）及 `react: "^18.2.0 || ^19.0.0"`，并在 `peerDependenciesMeta` 中将宿主提供的 peer 标为 optional，避免 `dsh plugin add` 往 profile 里自动拉取重复的旧版核心包。`devDependencies` 对齐到 `0.3.0-rc.2`、`@deepseek-ai/cordis ~4.2.0` 与 React `19.3.x`，`tsdown.config.ts` 同步更新 `PLATFORM_MODULES`。sidecar 与会话格式均无 schema 变化。
+
 `v0.16.0` 在页面隐藏时暂停浏览器半侧的 state 轮询（社区 PR [#22](https://github.com/fuhefei/dsh-sentinel/pull/22)，作者 @deestax：`document.visibilityState === "hidden"` 期间不发请求、不留 timer，恢复可见时立即刷新一次，节奏不变；实测隐藏 10 秒/20 秒窗口内 0 请求），并给唤醒消息加上结构化的批次标识（[#21](https://github.com/fuhefei/dsh-sentinel/issues/21)）。一条唤醒是每个 idle 边沿的一条 user 角色消息，其 source 现在为 `{ kind: "sentinel", watchIds: [...] }`——本次批次内所有触发所属 watch 的 id，按入队顺序去重。监听方（例如自动化模型路由）不必再从渲染标题里解析 `watch-N`；`watchIds` 在类型上是可选的，因为更早版本持久化的唤醒没有该字段，消费方对旧记录仍应回退到标题解析。sidecar 与会话格式均无 schema 变化。
 
 `v0.15.0` 新增计划超时唤醒（[#18](https://github.com/fuhefei/dsh-sentinel/issues/18)），并恢复与 DSH `0.2.2-rc.2` 的兼容（[#20](https://github.com/fuhefei/dsh-sentinel/issues/20)）。watch 现在可以带 `timeout_seconds`：到点仍从未触发时，哨兵会投递一次带最后观测结果的超时唤醒并注销该 watch；`expires_in_seconds` 仍是静默取消的生命周期上限。根级 agent 判定不再假设 `ctx.agents.roots()` 存在：DSH `0.2.2-rc.2` 删掉了该注册表方法，插件改为回退到"会话 header origin 不是 `subagent` 的确切存活注册项"（上游迁移指南给出的替代写法），在仍提供 `roots()` 的宿主上继续沿用旧路径，并保证未来宿主 API 漂移只会留下一次性告警而不会中断会话创建。
@@ -134,6 +140,7 @@ templates/layouts/document.html  文档元信息与资源链接
 
 在以下宿主版本上实测通过（插件加载、duty 租约持有、web 路由应答均正常）。session 传感器要求宿主提供根级 `session/event` 事件流，受支持的 0.2.x 线均具备；在支持范围之外的宿主上，watch 会被接受但永远不会触发。sidecar 回滚提示：含 session watch 行（新 `kind`，或 fired 行上的 `trigger.kind: "session"`）的 `sentinel.jsonl` 会被 0.13.2 及更旧的 reader 拒绝——降级前先取消这些 watch。超时唤醒同理：`timeout_seconds` watch 超时后写入的 fired 行带 `trigger.kind: "timeout"`（0.15.0 起），会被 0.14.x 及更旧的 reader 拒绝——降级前先取消带超时的 watch。
 
+- `0.3.0-rc.2` —— 2026-12-15，`v0.17.0`：在隔离的真实 DSH `0.3.0-rc.2`（Node 24.24.0、React 19 前端）上完成全链路实测，并在 DSH `0.2.1-rc.4` 上通过向后兼容回归。`dsh plugin --profile web add` 与 `headless add` 净装仅拉取必要运行时依赖，零 peer 告警、零重复 DSH 核心包。进程内实测：`sentinel_watch` / `sentinel_list` / `sentinel_cancel` 注册与调用正常；路由鉴权矩阵验证通过（`/state`、`/dashboard`、`/cancel` 未鉴权返回 `401`；`POST /hook` 无头推送返回 `200`、跨站/非法 Origin 返回 `403`）；`session` watch 在目标 `turn/end` 正常触发；休眠会话经文件 watch 唤醒并通过 `agentPresets.presetForSession` 恢复原 preset（`sessionProjections.stateOf` 调用次数为 0）；webhook、session 与休眠文件唤醒均正确持久化 `source.watchIds`。React 19 真实 Chrome 实测：`SentinelPanel`、会话输入框上方 `SentinelDock`（折叠与展开态）、独立 `/dashboard` 与取消按钮（`POST /cancel` 返回 `200`）均正常渲染与交互，控制台与页面 0 报错。
 - `0.2.2-rc.2` —— 2026-11-13，`v0.15.0`：DSH `0.2.2-rc.2` 删除了 `AgentRegistry.roots()`，根级判定改为特性探测，缺失时按上游 `session.header.origin !== "subagent"` 过滤存活 agent，新建会话不再因 `TypeError: ctx.agents.roots is not a function` 失败。回归测试覆盖两种注册表形态，以及一个"无法判定时必须告警、不得抛出"的形态。本版本同时新增计划超时唤醒（`timeout_seconds`）；全部 236 个测试通过。
 - `0.2.2-rc.1` —— 2026-11-10，`v0.14.1` 对齐最新 DSH 0.2 线。构建依赖升级到 `0.2.2-rc.1`，`schemastery` 升到 `3.19.x`，显式声明 session projection 类型入口。DSH `0.2.2` 将投影状态返回值改为 `unknown`，恢复保存的 preset 时增加可空字符串边界收窄。`pnpm typecheck`、`pnpm build` 和全部 208 个测试通过；线上 profile 已加载 `dsh-sentinel 0.14.1`，`check-sentinel-deploy.sh` 返回 `RESULT: PASS`。
 - `0.2.1-rc.4` —— 2026-11-02，线上 web 部署由 `0.2.1-rc.2` 升级、并同时部署 `v0.14.0` 插件（launcher 备份 + profile 净装 + 自动核验/回滚保留；升级前先在线上 profile 副本上彩排）：launcher `0.2.1-rc.4`、sentinel **0.14.0**、web-shell `0.2.0`；boot 图 72 条、两个客户端 bundle 正常下发、duty 租约与 state 路由应答、零跳过 bundle / 零 activation warning、profile 无宿主 `@deepseek-ai` 依赖。profile patch 已配置 `locale: zh`（服务端中文消息）。部署自带的 `check-sentinel-deploy.sh` 返回 `RESULT: PASS`。
@@ -147,7 +154,7 @@ templates/layouts/document.html  文档元信息与资源链接
 - `0.1.0-rc.8` —— 2026-08-20，scratch profile 冒烟
 - `0.1.0-rc.7` —— 2026-08-20，正式 web 部署
 
-这里的兼容指 cordis loader 条目、`ctx.agents` 跟进通道、所声明的 slot 座位和 web 路由持续可用；若某版本破坏了其中任一环节，请提 issue。插件的 harness 依赖（`@deepseek-ai/dsh-tools`、`@deepseek-ai/dsh-llm`、`@deepseek-ai/dsh-scope`）同时是 `peerDependencies` 与 `devDependencies`：运行时单实例由宿主提供（第二份核心包持有不同的 `TOOL_RUNTIME_SCHEDULER` Symbol，真实工具调用会坏），精确的 dev 钉版则让本地 typecheck/build 停在已验证线上。`@deepseek-ai/cordis` 与 `react` 仍是 peer，支持范围由 `engines.dsh` 声明。
+这里的兼容指 cordis loader 条目、`ctx.agents` 跟进通道、所声明的 slot 座位和 web 路由持续可用；若某版本破坏了其中任一环节，请提 issue。插件的 harness 依赖（`@deepseek-ai/dsh-tools`、`@deepseek-ai/dsh-llm`）同时是 `peerDependencies` 与 `devDependencies`：运行时单实例由宿主提供（第二份核心包持有不同的 `TOOL_RUNTIME_SCHEDULER` Symbol，真实工具调用会坏），精确的 dev 钉版则让本地 typecheck/build 停在已验证线上。`@deepseek-ai/cordis` 与 `react` 仍是 peer，支持范围由 `engines.dsh` 声明。
 
 ## 安装
 
@@ -161,7 +168,7 @@ dsh plugin --profile web add dsh-sentinel
 或者直接从 git 装（构建产物直接提交在仓库里，git 源安装不需要跑构建）：
 
 ```sh
-dsh plugin --profile web add "github:fuhefei/dsh-sentinel#v0.16.0"
+dsh plugin --profile web add "github:fuhefei/dsh-sentinel#v0.17.0"
 ```
 
 示例里的 tag 会随最新 release 更新；更旧的 tag 钉的是更旧的宿主线，抄进别的 dsh 版本前请先看 [Releases](https://github.com/fuhefei/dsh-sentinel/releases)（或干脆去掉 tag 跟 `main`）。

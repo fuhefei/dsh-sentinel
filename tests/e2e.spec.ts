@@ -9,7 +9,7 @@ import { apply, CANCEL_PATH, DASHBOARD_PATH, DEFAULT_CONFIG, HOOK_PATH, inject, 
 
 /** Minimal structural doubles for the host surfaces the plugin touches. */
 
-function makeHarness(resumable: string[] = [], options: { headless?: boolean; savedPreset?: string; reasoningEffort?: string; legacyRoots?: boolean } = {}) {
+function makeHarness(resumable: string[] = [], options: { headless?: boolean; savedPreset?: string; presetLookup?: 'service' | 'projection'; reasoningEffort?: string; legacyRoots?: boolean } = {}) {
   const followups: string[] = []
   // The wakeup's message-source attribution: our own declared `sentinel` kind
   // (DSH 0.1.7 dropped the shared `plugin` kind) plus the batch's `watchIds`.
@@ -74,7 +74,7 @@ function makeHarness(resumable: string[] = [], options: { headless?: boolean; sa
   const agent = buildAgent('session-e2e')
   live.set(agent.id, agent)
 
-  const routes: Array<{ path: string; handler: (req: unknown, res: unknown) => void }> = []
+  const routes: Array<{ path: string; auth?: string; handler: (req: unknown, res: unknown) => void }> = []
   // DSH 0.2.2-rc.2 removed AgentRegistry.roots(); `legacyRoots: false` models
   // that host. Both shapes classify roots the same way: live agents that are
   // not explicit subagents (durable fork lineage does not matter).
@@ -102,9 +102,19 @@ function makeHarness(resumable: string[] = [], options: { headless?: boolean; sa
     agentDefaultModel: { currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-chat', ...(options.reasoningEffort === undefined ? {} : { reasoningEffort: options.reasoningEffort }) }) },
     agents,
   }
+  let projectionStateOfCalls = 0
   const services: Record<string, unknown> = options.savedPreset === undefined ? {} : {
-    agentPresets: { mount: async (_ctx: unknown, presetId?: string) => { mountedPresets.push(presetId ?? 'current-default') } },
+    agentPresets: {
+      ...(options.presetLookup === 'service' ? {
+        presetForSession: (session: { id: string }) => {
+          expect(session.id).toBe('session-e2e')
+          return options.savedPreset ?? null
+        },
+      } : {}),
+      mount: async (_ctx: unknown, presetId?: string) => { mountedPresets.push(presetId ?? 'current-default') },
+    },
     sessionProjections: { stateOf: (session: { id: string }, key: string) => {
+      projectionStateOfCalls += 1
       expect(session.id).toBe('session-e2e')
       expect(key).toBe('agentPreset')
       return options.savedPreset
@@ -114,7 +124,7 @@ function makeHarness(resumable: string[] = [], options: { headless?: boolean; sa
   if (options.headless !== true) {
     rootCtx['webServer'] = {
       port: 3080,
-      register(route: { path: string; handler: (req: unknown, res: unknown) => void }) {
+      register(route: { path: string; auth?: string; handler: (req: unknown, res: unknown) => void }) {
         routes.push(route)
         return () => {}
       },
@@ -127,7 +137,7 @@ function makeHarness(resumable: string[] = [], options: { headless?: boolean; sa
     return () => {}
   }
 
-  return { agent, followups, sources, tools, routes, cleanups, rootCtx, live, resumeCalls, resumedOptions, mountedPresets, emit, buildAgent, rootsCalls }
+  return { agent, followups, sources, tools, routes, cleanups, rootCtx, live, resumeCalls, resumedOptions, mountedPresets, emit, buildAgent, rootsCalls, get projectionStateOfCalls() { return projectionStateOfCalls } }
 }
 
 function sleep(ms: number): Promise<void> {
@@ -288,9 +298,28 @@ describe('sentinel end-to-end (in-process)', () => {
     await expect(readFile(join(original, 'sentinel.lease'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' })
   })
 
-  it.each(['preset', 'reasoning', 'preset-free composition'] as const)('preserves %s when a watch resumes a dormant session', async (field) => {
+  it('registers the webhook route as anonymous while leaving UI and control routes on host-required auth', async () => {
     await freshHome()
-    const harness = makeHarness(['session-e2e'], { ...(field === 'preset-free composition' ? {} : { savedPreset: 'historical-preset' }), reasoningEffort: 'high' })
+    const harness = makeHarness()
+    harnesses.push(harness)
+    apply(harness.rootCtx as never, { ...DEFAULT_CONFIG, heartbeatMs: 100 })
+    const byPath = new Map(harness.routes.map(route => [route.path, route]))
+    expect(byPath.get(HOOK_PATH)?.auth).toBe('anonymous')
+    expect(byPath.get(STATE_PATH)?.auth).toBeUndefined()
+    expect(byPath.get(DASHBOARD_PATH)?.auth).toBeUndefined()
+    expect(byPath.get(CANCEL_PATH)?.auth).toBeUndefined()
+    for (const [path, route] of byPath) {
+      if (path !== HOOK_PATH) expect(route.auth).toBeUndefined()
+    }
+  })
+
+  it.each(['preset', 'preset-via-service', 'reasoning', 'preset-free composition'] as const)('preserves %s when a watch resumes a dormant session', async (field) => {
+    await freshHome()
+    const harness = makeHarness(['session-e2e'], {
+      ...(field === 'preset-free composition' ? {} : { savedPreset: 'historical-preset' }),
+      ...(field === 'preset-via-service' ? { presetLookup: 'service' as const } : {}),
+      reasoningEffort: 'high',
+    })
     harnesses.push(harness)
     apply(harness.rootCtx as never, { ...DEFAULT_CONFIG, heartbeatMs: 100 })
     harness.emit('agent/created', { agent: harness.agent })
@@ -310,7 +339,10 @@ describe('sentinel end-to-end (in-process)', () => {
       for (const listener of ends) listener()
     })
     await expect.poll(() => harness.followups.length).toBe(1)
-    if (field === 'preset') expect(harness.mountedPresets).toEqual(['historical-preset'])
+    if (field === 'preset' || field === 'preset-via-service') {
+      expect(harness.mountedPresets).toEqual(['historical-preset'])
+      expect(harness.projectionStateOfCalls).toBe(field === 'preset-via-service' ? 0 : 1)
+    }
     else {
       expect(harness.resumedOptions[0]).toEqual({ provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high' })
       if (field === 'preset-free composition') expect(harness.mountedPresets).toEqual([])

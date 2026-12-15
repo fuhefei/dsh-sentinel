@@ -223,6 +223,8 @@ interface ContextLike {
     register(route: {
       kind: 'exact'
       path: string
+      /** DSH 0.3+ WebServer auth policy (defaults to 'required' when omitted); ignored by 0.2.x hosts. */
+      auth?: 'anonymous' | 'required' | 'deny'
       handler: (req: {
         url?: string
         method?: string
@@ -759,9 +761,18 @@ class SentinelRuntime {
             setup: async (agentCtx, agent) => {
               const presets = this.ctx.get?.('agentPresets')
               if (presets === undefined) return
-              const projections = this.ctx.get?.('sessionProjections')
-              if (projections === undefined) throw new Error('dsh-sentinel: agentPresets requires sessionProjections to restore the saved preset')
-              const presetId = (projections.stateOf(agent.session, 'agentPreset') as string | null | undefined) ?? undefined
+              let presetId: string | undefined
+              // DSH 0.3+ exposes agentPresets.presetForSession(session) and deprecates
+              // sessionProjections.stateOf(session, key); prefer the domain service when
+              // present and fall back to the projection lookup on 0.2.x hosts.
+              const presetLookup = (presets as { presetForSession?: (session: typeof agent.session) => string | null | undefined }).presetForSession
+              if (typeof presetLookup === 'function') {
+                presetId = presetLookup.call(presets, agent.session) ?? undefined
+              } else {
+                const projections = this.ctx.get?.('sessionProjections')
+                if (projections === undefined) throw new Error('dsh-sentinel: agentPresets requires sessionProjections to restore the saved preset')
+                presetId = (projections.stateOf(agent.session, 'agentPreset') as string | null | undefined) ?? undefined
+              }
               await presets.mount(agentCtx, presetId)
             },
           })
@@ -1687,9 +1698,15 @@ function registerRoutes(runtime: SentinelRuntime, ctx: ContextLike, webServer: W
     },
   }))
 
+  // Webhook pushes come from headerless callers (curl, CI jobs) without a
+  // browser session cookie. DSH 0.3+ WebServer defaults omitted auth to
+  // 'required', so opt this route into 'anonymous'; the host Host/Origin
+  // trust fence still runs before anonymous admission, and requestAllowed()
+  // enforces the local cross-site / DNS-rebinding boundary.
   const stopHook = webServer.register({
     kind: 'exact',
     path: HOOK_PATH,
+    auth: 'anonymous',
     handler: (req, res) => {
       const respond = (status: number, body: Record<string, unknown>): void => {
         res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })

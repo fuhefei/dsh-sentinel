@@ -1,8 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import type { LocaleSnapshot } from '@deepseek-ai/dsh-client-locale/client'
-import { createElement, type ComponentType, type ReactElement } from 'react'
-import { act, create, type ReactTestRenderer, type ReactTestRendererJSON } from 'react-test-renderer'
+import { act, createElement, type ComponentType, type ReactElement } from 'react'
+import { create, type ReactTestRenderer, type ReactTestRendererJSON } from 'react-test-renderer'
+
+// React 19 requires opting the test global into act() explicitly.
+;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 import { createClientLocaleSource, resolveClientLocale } from '../src/client/locale.ts'
 import { apply } from '../src/client/index.tsx'
 
